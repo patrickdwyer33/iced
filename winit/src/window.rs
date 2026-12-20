@@ -92,6 +92,7 @@ where
                 redraw_at: None,
                 last_drawn: None,
                 frame_due: None,
+                has_input: false,
                 frame_clock: FrameClock {
                     anchor: Instant::now(),
                     period: None,
@@ -200,6 +201,9 @@ where
     last_drawn: Option<Instant>,
     /// The end of the current frame slot, while a redraw waits for it.
     frame_due: Option<Instant>,
+    /// Whether a key press or a mouse button event was processed since the
+    /// last draw.
+    has_input: bool,
     frame_clock: FrameClock,
     preedit: Option<Preedit<P::Renderer>>,
     ime_state: Option<(Rectangle, input_method::Purpose)>,
@@ -259,10 +263,16 @@ pub enum FrameSlot {
 /// window first drew, and `last_drawn` is the start of the slot the window
 /// last drew in. A draw that happens late is still stamped with the start of
 /// its slot, so a late wake-up does not push every later frame back.
+///
+/// A redraw that shows `input` never waits. Inside a slot the window already
+/// drew in, it takes the next slot early: the frame after it waits for that
+/// slot to end, so the window still draws once per period on average and
+/// never gets ahead of the display for longer than a frame.
 pub fn frame_slot(
     now: Instant,
     last_drawn: Option<Instant>,
     period: Option<Duration>,
+    input: bool,
 ) -> FrameSlot {
     let (Some(last_drawn), Some(period)) = (last_drawn, period.filter(|period| !period.is_zero()))
     else {
@@ -272,8 +282,14 @@ pub fn frame_slot(
     let elapsed = now.saturating_duration_since(last_drawn);
 
     if elapsed < period {
-        return FrameSlot::Wait {
-            until: last_drawn + period,
+        return if input {
+            FrameSlot::Draw {
+                slot: last_drawn + period,
+            }
+        } else {
+            FrameSlot::Wait {
+                until: last_drawn + period,
+            }
         };
     }
 
@@ -294,12 +310,19 @@ where
     /// may draw again if it already drew in the current slot.
     ///
     /// In the latter case, the pending redraw is scheduled for the end of
-    /// the slot.
+    /// the slot. A window with [input](Self::notice_input) to show always
+    /// draws.
     pub fn pace(&mut self, now: Instant) -> Option<Instant> {
-        match frame_slot(now, self.last_drawn, self.frame_clock.period) {
+        match frame_slot(
+            now,
+            self.last_drawn,
+            self.frame_clock.period,
+            self.has_input,
+        ) {
             FrameSlot::Draw { slot } => {
                 self.last_drawn = Some(slot);
                 self.frame_due = None;
+                self.has_input = false;
 
                 None
             }
@@ -310,6 +333,13 @@ where
                 Some(until)
             }
         }
+    }
+
+    /// Notes that the window has processed a key press or a mouse button
+    /// event, so that its next frame is drawn without waiting for a frame
+    /// slot.
+    pub fn notice_input(&mut self) {
+        self.has_input = true;
     }
 
     pub fn tick(&mut self, now: Instant) -> Instant {
@@ -623,7 +653,7 @@ mod tests {
         let now = Instant::now();
 
         assert_eq!(
-            frame_slot(now, None, Some(PERIOD)),
+            frame_slot(now, None, Some(PERIOD), false),
             FrameSlot::Draw { slot: now }
         );
     }
@@ -634,7 +664,7 @@ mod tests {
         let now = slot + Duration::from_millis(1);
 
         assert_eq!(
-            frame_slot(now, Some(slot), None),
+            frame_slot(now, Some(slot), None, false),
             FrameSlot::Draw { slot: now }
         );
     }
@@ -645,7 +675,7 @@ mod tests {
         let now = slot + Duration::from_millis(5);
 
         assert_eq!(
-            frame_slot(now, Some(slot), Some(PERIOD)),
+            frame_slot(now, Some(slot), Some(PERIOD), false),
             FrameSlot::Wait {
                 until: slot + PERIOD
             }
@@ -657,7 +687,7 @@ mod tests {
         let slot = Instant::now();
 
         assert_eq!(
-            frame_slot(slot + PERIOD, Some(slot), Some(PERIOD)),
+            frame_slot(slot + PERIOD, Some(slot), Some(PERIOD), false),
             FrameSlot::Draw {
                 slot: slot + PERIOD
             }
@@ -670,16 +700,57 @@ mod tests {
         let late = slot + PERIOD + Duration::from_millis(3);
 
         // The draw is 3 ms late, and its slot is where the grid has it...
-        let FrameSlot::Draw { slot: drawn } = frame_slot(late, Some(slot), Some(PERIOD)) else {
+        let FrameSlot::Draw { slot: drawn } = frame_slot(late, Some(slot), Some(PERIOD), false)
+        else {
             panic!("a redraw past its slot's end draws");
         };
         assert_eq!(drawn, slot + PERIOD);
 
         // ...so the next slot ends where it would have with no delay.
         assert_eq!(
-            frame_slot(late + Duration::from_millis(1), Some(drawn), Some(PERIOD)),
+            frame_slot(
+                late + Duration::from_millis(1),
+                Some(drawn),
+                Some(PERIOD),
+                false
+            ),
             FrameSlot::Wait {
                 until: slot + PERIOD * 2
+            }
+        );
+    }
+
+    #[test]
+    fn a_waiting_key_draws_at_once() {
+        let slot = Instant::now();
+        let now = slot + Duration::from_millis(5);
+
+        // The frame takes the next slot early...
+        assert_eq!(
+            frame_slot(now, Some(slot), Some(PERIOD), true),
+            FrameSlot::Draw {
+                slot: slot + PERIOD
+            }
+        );
+
+        // ...so the frame after it waits for that slot to end.
+        assert_eq!(
+            frame_slot(slot + PERIOD, Some(slot + PERIOD), Some(PERIOD), false),
+            FrameSlot::Wait {
+                until: slot + PERIOD * 2
+            }
+        );
+    }
+
+    #[test]
+    fn a_waiting_key_past_its_slot_draws_in_the_slot_it_falls_in() {
+        let slot = Instant::now();
+        let now = slot + PERIOD * 2 + Duration::from_millis(1);
+
+        assert_eq!(
+            frame_slot(now, Some(slot), Some(PERIOD), true),
+            FrameSlot::Draw {
+                slot: slot + PERIOD * 2
             }
         );
     }
@@ -690,7 +761,7 @@ mod tests {
         let now = slot + PERIOD * 7 + Duration::from_millis(2);
 
         assert_eq!(
-            frame_slot(now, Some(slot), Some(PERIOD)),
+            frame_slot(now, Some(slot), Some(PERIOD), false),
             FrameSlot::Draw {
                 slot: slot + PERIOD * 7
             }

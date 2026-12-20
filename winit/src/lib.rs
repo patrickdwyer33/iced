@@ -1104,6 +1104,21 @@ async fn run_instance<P>(
                                 continue;
                             }
 
+                            // The frame that answers a key press or a click
+                            // does not wait for its frame slot
+                            if window_events.iter().any(|event| {
+                                matches!(
+                                    event,
+                                    core::Event::Keyboard(core::keyboard::Event::KeyPressed { .. })
+                                        | core::Event::Mouse(
+                                            core::mouse::Event::ButtonPressed(_)
+                                                | core::mouse::Event::ButtonReleased(_)
+                                        )
+                                )
+                            }) {
+                                window.notice_input();
+                            }
+
                             let (ui_state, statuses) = user_interfaces
                                 .get_mut(&id)
                                 .expect("Get user interface")
