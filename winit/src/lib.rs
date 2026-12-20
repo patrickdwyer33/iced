@@ -1030,6 +1030,11 @@ async fn run_instance<P>(
                             | winit::event::WindowEvent::Occluded(false) => {
                                 window.raw.request_redraw();
                             }
+                            winit::event::WindowEvent::Moved(_) => {
+                                // The window may be on a monitor with another
+                                // refresh rate now
+                                window.sync_refresh_rate(Instant::now());
+                            }
                             winit::event::WindowEvent::ThemeChanged(theme) => {
                                 let mode = conversion::theme_mode(theme);
 
