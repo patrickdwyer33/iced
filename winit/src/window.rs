@@ -284,6 +284,8 @@ pub enum FrameSlot {
 /// drew in, it takes the next slot early: the frame after it waits for that
 /// slot to end, so the window still draws once per period on average and
 /// never gets ahead of the display for longer than a frame.
+/// Further inputs before that slot starts draw at once as well, without
+/// taking any more slots.
 pub fn frame_slot(
     now: Instant,
     last_drawn: Option<Instant>,
@@ -299,8 +301,15 @@ pub fn frame_slot(
 
     if elapsed < period {
         return if input {
+            // A slot that starts after `now` was already taken early by a
+            // previous input; taking one more for each input would push the
+            // next frame further away with every key
             FrameSlot::Draw {
-                slot: last_drawn + period,
+                slot: if last_drawn > now {
+                    last_drawn
+                } else {
+                    last_drawn + period
+                },
             }
         } else {
             FrameSlot::Wait {
@@ -768,6 +777,42 @@ mod tests {
                 until: slot + PERIOD * 2
             }
         );
+    }
+
+    #[test]
+    fn a_second_key_in_the_same_slot_takes_no_further_slot() {
+        let slot = Instant::now();
+        let first = slot + Duration::from_millis(5);
+        let second = slot + Duration::from_millis(11);
+
+        let FrameSlot::Draw { slot: taken } = frame_slot(first, Some(slot), Some(PERIOD), true)
+        else {
+            panic!("a waiting key draws");
+        };
+
+        // The second key draws at once too, in the slot the first took.
+        assert_eq!(
+            frame_slot(second, Some(taken), Some(PERIOD), true),
+            FrameSlot::Draw { slot: taken }
+        );
+    }
+
+    #[test]
+    fn keys_faster_than_the_display_never_get_more_than_a_slot_ahead() {
+        let start = Instant::now();
+        let mut last_drawn = start;
+
+        for key in 1..=200 {
+            let now = start + Duration::from_millis(15) * key;
+
+            let FrameSlot::Draw { slot } = frame_slot(now, Some(last_drawn), Some(PERIOD), true)
+            else {
+                panic!("a waiting key draws");
+            };
+
+            assert!(slot <= now + PERIOD);
+            last_drawn = slot;
+        }
     }
 
     #[test]
