@@ -754,6 +754,19 @@ async fn run_instance<P>(
                             continue;
                         }
 
+                        // A window draws at most once per display frame. A redraw
+                        // requested sooner waits for the frame slot to end, while
+                        // the event loop keeps processing events and messages.
+                        if window.pace(Instant::now()).is_some() {
+                            if let Some(redraw_at) = window_manager.redraw_at() {
+                                let _ = control_sender.start_send(Control::ChangeFlow(
+                                    ControlFlow::WaitUntil(redraw_at),
+                                ));
+                            }
+
+                            continue;
+                        }
+
                         let frame_time = Instant::now();
 
                         // Window was resized between redraws

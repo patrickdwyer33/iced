@@ -90,6 +90,8 @@ where
                 renderer,
                 mouse_interaction: mouse::Interaction::None,
                 redraw_at: None,
+                last_drawn: None,
+                frame_due: None,
                 frame_clock: FrameClock {
                     anchor: Instant::now(),
                     period: None,
@@ -194,6 +196,10 @@ where
     pub surface_error_at: Option<Instant>,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
+    /// The start of the frame slot the window last drew in.
+    last_drawn: Option<Instant>,
+    /// The end of the current frame slot, while a redraw waits for it.
+    frame_due: Option<Instant>,
     frame_clock: FrameClock,
     preedit: Option<Preedit<P::Renderer>>,
     ime_state: Option<(Rectangle, input_method::Purpose)>,
@@ -236,12 +242,76 @@ impl FrameClock {
     }
 }
 
+/// What a window does about a redraw requested at a given time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameSlot {
+    /// Draw now, in the frame slot starting at `slot`.
+    Draw { slot: Instant },
+    /// The window already drew in the current frame slot; redraw at `until`,
+    /// when the slot ends.
+    Wait { until: Instant },
+}
+
+/// Decides whether a redraw requested at `now` draws or waits, so that a
+/// window draws at most once per display frame.
+///
+/// Frame slots lie on a grid of the display's `period` that starts where the
+/// window first drew, and `last_drawn` is the start of the slot the window
+/// last drew in. A draw that happens late is still stamped with the start of
+/// its slot, so a late wake-up does not push every later frame back.
+pub fn frame_slot(
+    now: Instant,
+    last_drawn: Option<Instant>,
+    period: Option<Duration>,
+) -> FrameSlot {
+    let (Some(last_drawn), Some(period)) = (last_drawn, period.filter(|period| !period.is_zero()))
+    else {
+        return FrameSlot::Draw { slot: now };
+    };
+
+    let elapsed = now.saturating_duration_since(last_drawn);
+
+    if elapsed < period {
+        return FrameSlot::Wait {
+            until: last_drawn + period,
+        };
+    }
+
+    let slots = elapsed.as_nanos() / period.as_nanos();
+
+    FrameSlot::Draw {
+        slot: last_drawn + Duration::from_nanos_u128(slots * period.as_nanos()),
+    }
+}
+
 impl<P, C> Window<P, C>
 where
     P: Program,
     C: Compositor<Renderer = P::Renderer>,
     P::Theme: theme::Base,
 {
+    /// Claims the frame slot at `now` for a draw, or returns when the window
+    /// may draw again if it already drew in the current slot.
+    ///
+    /// In the latter case, the pending redraw is scheduled for the end of
+    /// the slot.
+    pub fn pace(&mut self, now: Instant) -> Option<Instant> {
+        match frame_slot(now, self.last_drawn, self.frame_clock.period) {
+            FrameSlot::Draw { slot } => {
+                self.last_drawn = Some(slot);
+                self.frame_due = None;
+
+                None
+            }
+            FrameSlot::Wait { until } => {
+                self.redraw_at = Some(until);
+                self.frame_due = Some(until);
+
+                Some(until)
+            }
+        }
+    }
+
     pub fn tick(&mut self, now: Instant) -> Instant {
         let mut next = self.frame_clock.quantize(now);
 
@@ -308,7 +378,8 @@ where
                 self.frame_burst += 1;
             }
             RedrawRequest::At(at) => {
-                self.redraw_at = Some(at);
+                // A redraw waiting for its frame slot must not be pushed back
+                self.redraw_at = Some(self.frame_due.map_or(at, |due| at.min(due)));
                 self.frame_burst = 0;
             }
             RedrawRequest::Wait => {
@@ -544,8 +615,87 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::FrameClock;
+    use super::{FrameClock, FrameSlot, frame_slot};
     use crate::core::time::{Duration, Instant};
+
+    #[test]
+    fn a_first_redraw_draws_at_once() {
+        let now = Instant::now();
+
+        assert_eq!(
+            frame_slot(now, None, Some(PERIOD)),
+            FrameSlot::Draw { slot: now }
+        );
+    }
+
+    #[test]
+    fn a_redraw_without_a_period_draws_at_once() {
+        let slot = Instant::now();
+        let now = slot + Duration::from_millis(1);
+
+        assert_eq!(
+            frame_slot(now, Some(slot), None),
+            FrameSlot::Draw { slot: now }
+        );
+    }
+
+    #[test]
+    fn a_redraw_inside_its_slot_waits_for_the_slots_end() {
+        let slot = Instant::now();
+        let now = slot + Duration::from_millis(5);
+
+        assert_eq!(
+            frame_slot(now, Some(slot), Some(PERIOD)),
+            FrameSlot::Wait {
+                until: slot + PERIOD
+            }
+        );
+    }
+
+    #[test]
+    fn a_redraw_at_its_slots_end_draws_in_the_next_slot() {
+        let slot = Instant::now();
+
+        assert_eq!(
+            frame_slot(slot + PERIOD, Some(slot), Some(PERIOD)),
+            FrameSlot::Draw {
+                slot: slot + PERIOD
+            }
+        );
+    }
+
+    #[test]
+    fn a_late_wake_keeps_the_grid() {
+        let slot = Instant::now();
+        let late = slot + PERIOD + Duration::from_millis(3);
+
+        // The draw is 3 ms late, and its slot is where the grid has it...
+        let FrameSlot::Draw { slot: drawn } = frame_slot(late, Some(slot), Some(PERIOD)) else {
+            panic!("a redraw past its slot's end draws");
+        };
+        assert_eq!(drawn, slot + PERIOD);
+
+        // ...so the next slot ends where it would have with no delay.
+        assert_eq!(
+            frame_slot(late + Duration::from_millis(1), Some(drawn), Some(PERIOD)),
+            FrameSlot::Wait {
+                until: slot + PERIOD * 2
+            }
+        );
+    }
+
+    #[test]
+    fn a_redraw_after_idle_slots_draws_in_the_slot_it_falls_in() {
+        let slot = Instant::now();
+        let now = slot + PERIOD * 7 + Duration::from_millis(2);
+
+        assert_eq!(
+            frame_slot(now, Some(slot), Some(PERIOD)),
+            FrameSlot::Draw {
+                slot: slot + PERIOD * 7
+            }
+        );
+    }
 
     /// The period of a 60 Hz frame clock, as derived by `Window::reanchor`
     /// from a monitor with a 60 000 mHz refresh rate.
