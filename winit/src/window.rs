@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod link;
 mod state;
 
 use state::State;
@@ -33,6 +35,8 @@ where
 {
     aliases: BTreeMap<winit::window::WindowId, Id>,
     entries: BTreeMap<Id, Window<P, C>>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    follows_display: bool,
 }
 
 impl<P, C> Manager<P, C>
@@ -45,7 +49,18 @@ where
         Self {
             aliases: BTreeMap::new(),
             entries: BTreeMap::new(),
+            follows_display: false,
         }
+    }
+
+    /// Sets whether the frames of the windows opened from now on are
+    /// presented in step with the refreshes of their display, where the
+    /// platform can tell when those happen.
+    ///
+    /// That is the pacing to use when presents wait for the display, which
+    /// they do with vertical synchronization on.
+    pub fn follow_display(&mut self, follows_display: bool) {
+        self.follows_display = follows_display;
     }
 
     pub fn insert(
@@ -77,6 +92,22 @@ where
 
         let _ = self.aliases.insert(window.id(), id);
 
+        #[cfg(target_os = "macos")]
+        let pacer = self
+            .follows_display
+            .then(|| link::Pacer::new(&window))
+            .flatten();
+
+        #[cfg(target_os = "macos")]
+        log::info!(
+            "Frame pacer: {}",
+            if pacer.is_some() {
+                "display link"
+            } else {
+                "none"
+            }
+        );
+
         let _ = self.entries.insert(
             id,
             Window {
@@ -90,6 +121,9 @@ where
                 renderer,
                 mouse_interaction: mouse::Interaction::None,
                 redraw_at: None,
+                frame_due: None,
+                #[cfg(target_os = "macos")]
+                pacer,
                 frame_clock: FrameClock {
                     anchor: Instant::now(),
                     period: None,
@@ -198,6 +232,11 @@ where
     pub surface_error_at: Option<Instant>,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
+    /// When the next frame may be drawn, while a redraw waits for it.
+    frame_due: Option<Instant>,
+    /// The pacing of the frames by the refreshes of the display, if any.
+    #[cfg(target_os = "macos")]
+    pacer: Option<link::Pacer>,
     frame_clock: FrameClock,
     preedit: Option<Preedit<P::Renderer>>,
     ime_state: Option<(Rectangle, input_method::Purpose)>,
@@ -258,6 +297,54 @@ where
     C: Compositor<Renderer = P::Renderer>,
     P::Theme: theme::Base,
 {
+    /// Decides whether a redraw requested at `now` draws, or returns when
+    /// the window may draw if its frames are paced and it is too soon.
+    ///
+    /// In the latter case, the pending redraw is scheduled for that time.
+    pub fn pace(&mut self, now: Instant) -> Option<Instant> {
+        #[cfg(target_os = "macos")]
+        if let Some(pacer) = &mut self.pacer
+            && let Some(period) = self.frame_clock.period
+        {
+            self.frame_due = match pacer.pace(now, period) {
+                link::Pace::Draw { .. } => None,
+                link::Pace::WaitUntil { until } => Some(until),
+                link::Pace::WaitRefresh { next } => Some(next),
+            };
+
+            if self.frame_due.is_some() {
+                self.redraw_at = self.frame_due;
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        let _ = now;
+
+        self.frame_due
+    }
+
+    /// Notes that the frame being drawn was presented at `now`.
+    pub fn presented(&mut self, now: Instant) {
+        #[cfg(target_os = "macos")]
+        if let Some(pacer) = &mut self.pacer
+            && let Some(period) = self.frame_clock.period
+        {
+            pacer.presented(now, period);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        let _ = now;
+    }
+
+    /// Notes that the window has processed a key press or a mouse button
+    /// event, so that a paced window draws its next frame as soon as it may.
+    pub fn notice_input(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(pacer) = &mut self.pacer {
+            pacer.notice_input();
+        }
+    }
+
     pub fn tick(&mut self, now: Instant) -> Instant {
         let mut next = self.frame_clock.quantize(now);
 
@@ -336,7 +423,8 @@ where
                 self.frame_burst += 1;
             }
             RedrawRequest::At(at) => {
-                self.redraw_at = Some(at);
+                // A redraw waiting for its turn must not be pushed back
+                self.redraw_at = Some(self.frame_due.map_or(at, |due| at.min(due)));
                 self.frame_burst = 0;
             }
             RedrawRequest::Wait => {

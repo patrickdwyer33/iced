@@ -137,6 +137,7 @@ where
         control_sender,
         display_handle,
         is_daemon,
+        settings.vsync,
         backend_settings,
         renderer_settings,
         settings.fonts,
@@ -471,6 +472,7 @@ async fn run_instance<P>(
     mut control_sender: mpsc::UnboundedSender<Control>,
     display_handle: winit::event_loop::OwnedDisplayHandle,
     is_daemon: bool,
+    is_vsync: bool,
     backend_settings: backend::Settings,
     mut renderer_settings: renderer::Settings,
     default_fonts: Vec<Cow<'static, [u8]>>,
@@ -483,6 +485,7 @@ async fn run_instance<P>(
     use winit::event_loop::ControlFlow;
 
     let mut window_manager = window::Manager::new();
+    window_manager.follow_display(is_vsync);
     let mut is_window_opening = !is_daemon;
 
     let mut compositor = None;
@@ -754,6 +757,19 @@ async fn run_instance<P>(
                             continue;
                         }
 
+                        // A paced window draws at most once per refresh of its
+                        // display. A redraw requested sooner waits, while the
+                        // event loop keeps processing events and messages.
+                        if window.pace(Instant::now()).is_some() {
+                            if let Some(redraw_at) = window_manager.redraw_at() {
+                                let _ = control_sender.start_send(Control::ChangeFlow(
+                                    ControlFlow::WaitUntil(redraw_at),
+                                ));
+                            }
+
+                            continue;
+                        }
+
                         let frame_time = Instant::now();
 
                         // Window was resized between redraws
@@ -945,6 +961,7 @@ async fn run_instance<P>(
                         ) {
                             Ok(()) => {
                                 present_span.finish();
+                                window.presented(Instant::now());
                             }
                             Err(error) => match error {
                                 compositor::SurfaceError::OutOfMemory => {
@@ -1094,6 +1111,21 @@ async fn run_instance<P>(
 
                             if window_events.is_empty() {
                                 continue;
+                            }
+
+                            // The frame that answers a key press or a click
+                            // takes the place of the regular one
+                            if window_events.iter().any(|event| {
+                                matches!(
+                                    event,
+                                    core::Event::Keyboard(core::keyboard::Event::KeyPressed { .. })
+                                        | core::Event::Mouse(
+                                            core::mouse::Event::ButtonPressed(_)
+                                                | core::mouse::Event::ButtonReleased(_)
+                                        )
+                                )
+                            }) {
+                                window.notice_input();
                             }
 
                             let (ui_state, statuses) = user_interfaces
