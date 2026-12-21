@@ -101,9 +101,13 @@ where
             },
         );
 
-        self.entries
+        let window = self
+            .entries
             .get_mut(&id)
-            .expect("Get window that was just inserted")
+            .expect("Get window that was just inserted");
+
+        window.sync_refresh_rate(Instant::now());
+        window
     }
 
     pub fn is_empty(&self) -> bool {
@@ -216,6 +220,18 @@ impl FrameClock {
         self.anchor = now - period / 2;
     }
 
+    /// Takes the given period, reanchoring the grid if it differs from the
+    /// current one. Returns whether it did.
+    fn retime(&mut self, now: Instant, period: Duration) -> bool {
+        let is_new = self.period != Some(period);
+
+        if is_new {
+            self.reanchor(now, period);
+        }
+
+        is_new
+    }
+
     /// Snaps the given time to the frame grid, rounding up to the next
     /// point of the grid.
     ///
@@ -263,17 +279,29 @@ where
     }
 
     pub fn reanchor(&mut self, now: Instant) {
-        let period = self
-            .raw
+        if let Some(period) = self.monitor_period() {
+            self.frame_clock.reanchor(now, period);
+        }
+    }
+
+    /// Reads the refresh rate of the monitor the window is on, and reanchors
+    /// the frame clock if it differs from the one the clock runs at.
+    ///
+    /// A window dragged to a monitor with another refresh rate keeps its
+    /// size, so nothing else tells the frame clock about it.
+    pub fn sync_refresh_rate(&mut self, now: Instant) {
+        if let Some(period) = self.monitor_period() {
+            let _ = self.frame_clock.retime(now, period);
+        }
+    }
+
+    fn monitor_period(&self) -> Option<Duration> {
+        self.raw
             .current_monitor()
             .and_then(|monitor| monitor.refresh_rate_millihertz())
             .map(|millihertz| {
                 Duration::from_nanos(1_000_000_000_000 / u64::from(millihertz.max(1)))
-            });
-
-        if let Some(period) = period {
-            self.frame_clock.reanchor(now, period);
-        }
+            })
     }
 
     pub fn position(&self) -> Option<Point> {
@@ -546,6 +574,27 @@ where
 mod tests {
     use super::FrameClock;
     use crate::core::time::{Duration, Instant};
+
+    #[test]
+    fn retime_keeps_the_anchor_while_the_period_is_unchanged() {
+        let anchor = Instant::now();
+        let mut clock = clock(anchor);
+
+        assert!(!clock.retime(anchor + Duration::from_millis(40), PERIOD));
+        assert_eq!(clock.anchor, anchor);
+    }
+
+    #[test]
+    fn retime_reanchors_on_a_new_period() {
+        let anchor = Instant::now();
+        let mut clock = clock(anchor);
+        let now = anchor + Duration::from_millis(40);
+        let faster = PERIOD / 2;
+
+        assert!(clock.retime(now, faster));
+        assert_eq!(clock.period, Some(faster));
+        assert_eq!(clock.anchor, now - faster / 2);
+    }
 
     /// The period of a 60 Hz frame clock, as derived by `Window::reanchor`
     /// from a monitor with a 60 000 mHz refresh rate.
