@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod link;
 mod state;
 
 use state::State;
@@ -33,6 +35,8 @@ where
 {
     aliases: BTreeMap<winit::window::WindowId, Id>,
     entries: BTreeMap<Id, Window<P, C>>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    follows_display: bool,
 }
 
 impl<P, C> Manager<P, C>
@@ -45,7 +49,18 @@ where
         Self {
             aliases: BTreeMap::new(),
             entries: BTreeMap::new(),
+            follows_display: false,
         }
+    }
+
+    /// Sets whether the frames of the windows opened from now on are
+    /// presented in step with the refreshes of their display, where the
+    /// platform can tell when those happen.
+    ///
+    /// That is the pacing to use when presents wait for the display, which
+    /// they do with vertical synchronization on.
+    pub fn follow_display(&mut self, follows_display: bool) {
+        self.follows_display = follows_display;
     }
 
     pub fn insert(
@@ -77,6 +92,24 @@ where
 
         let _ = self.aliases.insert(window.id(), id);
 
+        #[cfg(target_os = "macos")]
+        let pacer = self
+            .follows_display
+            .then(|| link::Pacer::new(&window))
+            .flatten();
+
+        #[cfg(target_os = "macos")]
+        if self.follows_display {
+            log::info!(
+                "Frame pacer: {}",
+                if pacer.is_some() {
+                    "display link"
+                } else {
+                    "timer"
+                }
+            );
+        }
+
         let _ = self.entries.insert(
             id,
             Window {
@@ -93,6 +126,8 @@ where
                 last_drawn: None,
                 frame_due: None,
                 has_input: false,
+                #[cfg(target_os = "macos")]
+                pacer,
                 frame_clock: FrameClock {
                     anchor: Instant::now(),
                     period: None,
@@ -208,6 +243,9 @@ where
     /// Whether a key press or a mouse button event was processed since the
     /// last draw.
     has_input: bool,
+    /// The pacing of the frames by the refreshes of the display, if any.
+    #[cfg(target_os = "macos")]
+    pacer: Option<link::Pacer>,
     frame_clock: FrameClock,
     preedit: Option<Preedit<P::Renderer>>,
     ime_state: Option<(Rectangle, input_method::Purpose)>,
@@ -338,6 +376,32 @@ where
     /// the slot. A window with [input](Self::notice_input) to show always
     /// draws.
     pub fn pace(&mut self, now: Instant) -> Option<Instant> {
+        #[cfg(target_os = "macos")]
+        if let Some(pacer) = &mut self.pacer
+            && let Some(period) = self.frame_clock.period
+        {
+            return match pacer.pace(now, period, self.has_input) {
+                link::Pace::Draw { .. } => {
+                    self.frame_due = None;
+                    self.has_input = false;
+
+                    None
+                }
+                link::Pace::WaitUntil { until } => {
+                    self.redraw_at = Some(until);
+                    self.frame_due = Some(until);
+
+                    Some(until)
+                }
+                link::Pace::WaitRefresh { next } => {
+                    self.redraw_at = Some(next);
+                    self.frame_due = Some(next);
+
+                    Some(next)
+                }
+            };
+        }
+
         match frame_slot(
             now,
             self.last_drawn,
@@ -358,6 +422,19 @@ where
                 Some(until)
             }
         }
+    }
+
+    /// Notes that the frame being drawn was presented at `now`.
+    pub fn presented(&mut self, now: Instant) {
+        #[cfg(target_os = "macos")]
+        if let Some(pacer) = &mut self.pacer
+            && let Some(period) = self.frame_clock.period
+        {
+            pacer.presented(now, period);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        let _ = now;
     }
 
     /// Notes that the window has processed a key press or a mouse button

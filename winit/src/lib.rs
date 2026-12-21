@@ -137,6 +137,7 @@ where
         control_sender,
         display_handle,
         is_daemon,
+        settings.vsync,
         backend_settings,
         renderer_settings,
         settings.fonts,
@@ -471,6 +472,7 @@ async fn run_instance<P>(
     mut control_sender: mpsc::UnboundedSender<Control>,
     display_handle: winit::event_loop::OwnedDisplayHandle,
     is_daemon: bool,
+    is_vsync: bool,
     backend_settings: backend::Settings,
     mut renderer_settings: renderer::Settings,
     default_fonts: Vec<Cow<'static, [u8]>>,
@@ -483,6 +485,7 @@ async fn run_instance<P>(
     use winit::event_loop::ControlFlow;
 
     let mut window_manager = window::Manager::new();
+    window_manager.follow_display(is_vsync);
     let mut is_window_opening = !is_daemon;
 
     let mut compositor = None;
@@ -958,6 +961,7 @@ async fn run_instance<P>(
                         ) {
                             Ok(()) => {
                                 present_span.finish();
+                                window.presented(Instant::now());
                             }
                             Err(error) => match error {
                                 compositor::SurfaceError::OutOfMemory => {
