@@ -190,11 +190,13 @@ pub fn window_event(
                     },
                 }))
             }
-            winit::event::MouseScrollDelta::PixelDelta(position) => {
+            winit::event::MouseScrollDelta::PixelDelta(delta) => {
+                let delta = delta.to_logical::<f64>(f64::from(scale_factor));
+
                 Some(Event::Mouse(mouse::Event::WheelScrolled {
                     delta: mouse::ScrollDelta::Pixels {
-                        x: position.x as f32,
-                        y: position.y as f32,
+                        x: delta.x as f32,
+                        y: delta.y as f32,
                     },
                 }))
             }
@@ -1146,4 +1148,52 @@ pub fn ime_purpose(purpose: input_method::Purpose) -> winit::window::ImePurpose 
 // See: https://en.wikipedia.org/wiki/Private_Use_Areas
 fn is_private_use(c: char) -> bool {
     ('\u{E000}'..='\u{F8FF}').contains(&c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, MouseScrollDelta, TouchPhase, WindowEvent};
+    use winit::keyboard::ModifiersState;
+
+    fn scroll(delta: MouseScrollDelta, scale_factor: f32) -> mouse::ScrollDelta {
+        let event = WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta,
+            phase: TouchPhase::Moved,
+        };
+
+        match window_event(event, scale_factor, ModifiersState::empty()) {
+            Some(Event::Mouse(mouse::Event::WheelScrolled { delta })) => delta,
+            event => panic!("a wheel event is a scroll, and not {event:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pixel_scroll_is_as_long_in_logical_pixels_at_any_scale() {
+        for scale_factor in [1.0, 1.5, 2.0, 3.0] {
+            let delta = PhysicalPosition::new(
+                -8.0 * f64::from(scale_factor),
+                120.0 * f64::from(scale_factor),
+            );
+
+            assert_eq!(
+                scroll(MouseScrollDelta::PixelDelta(delta), scale_factor),
+                mouse::ScrollDelta::Pixels { x: -8.0, y: 120.0 },
+                "at a scale of {scale_factor}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_scroll_does_not_depend_on_the_scale() {
+        for scale_factor in [1.0, 1.5, 2.0] {
+            assert_eq!(
+                scroll(MouseScrollDelta::LineDelta(1.0, -3.0), scale_factor),
+                mouse::ScrollDelta::Lines { x: 1.0, y: -3.0 },
+            );
+        }
+    }
 }
