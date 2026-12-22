@@ -105,16 +105,47 @@ pub fn refreshes_between(last: Instant, began: Instant, period: Duration) -> u64
     (((elapsed + period / 2) / period) as u64).max(1)
 }
 
+/// How long after a key press a window is taken to be typed in.
+const TYPING: Duration = Duration::from_secs(1);
+
+/// Whether a window whose last key press was at `pressed` is being typed in
+/// at `now`.
+pub fn is_typing(pressed: Option<Instant>, now: Instant) -> bool {
+    pressed.is_some_and(|pressed| now.saturating_duration_since(pressed) < TYPING)
+}
+
 /// How long after a refresh began its regular frame is drawn, for a window
-/// whose frames take `cost` to draw and present.
+/// whose frames take `cost` to draw and present, and that is being typed in
+/// or not.
 ///
 /// The frame is left twice its cost and a millisecond before the next
-/// refresh, and at least three milliseconds; it is never drawn before the
+/// refresh, and at least the [`least_room`]; it is never drawn before the
 /// [`earliest`] time.
-pub fn late_for(period: Duration, cost: Duration) -> Duration {
-    let room = (cost * 2 + Duration::from_millis(1)).max(Duration::from_millis(3));
+pub fn late_for(period: Duration, cost: Duration, typing: bool) -> Duration {
+    let room = (cost * 2 + Duration::from_millis(1)).max(least_room(period, typing));
 
     period.saturating_sub(room).max(earliest(period))
+}
+
+/// The least time a frame is left before the next refresh.
+///
+/// Its cost ends as its present returns, and leaves out two things that make
+/// it miss the refresh: the graphics processor may take a few milliseconds
+/// more to finish it, and messages or events being processed when the frame
+/// is due hold it back. At 60 Hz it is left six milliseconds; at high
+/// refresh rates, three are all a short refresh can spare.
+///
+/// A key press that arrives after the frame waits for the next refresh, so
+/// the more room a frame is left, the more of them wait. While the window is
+/// being typed in, it is left three milliseconds at any rate.
+pub fn least_room(period: Duration, typing: bool) -> Duration {
+    let least = Duration::from_millis(3);
+
+    if typing {
+        least
+    } else {
+        (period * 36 / 100).max(least)
+    }
 }
 
 /// The usual cost of a frame, after a frame that took `sample`.
@@ -141,6 +172,8 @@ pub struct Pacer {
     /// Whether a key press or a mouse button event was processed since the
     /// last draw.
     has_input: bool,
+    /// When a key was last pressed.
+    key_pressed: Option<Instant>,
 }
 
 impl Pacer {
@@ -153,12 +186,20 @@ impl Pacer {
             draw_started: None,
             cost: Duration::ZERO,
             has_input: false,
+            key_pressed: None,
         })
     }
 
     /// Notes input for the next frame to show.
     pub fn notice_input(&mut self) {
         self.has_input = true;
+    }
+
+    /// Notes a key press at `now`, after which the window is taken to be
+    /// typed in for a while.
+    pub fn notice_key(&mut self, now: Instant) {
+        self.has_input = true;
+        self.key_pressed = Some(now);
     }
 
     /// Decides whether a redraw requested at `now` draws or waits. See
@@ -180,7 +221,7 @@ impl Pacer {
             began,
             period,
             self.drawn,
-            late_for(period, self.cost),
+            late_for(period, self.cost, is_typing(self.key_pressed, now)),
             self.has_input,
         );
 
@@ -371,14 +412,42 @@ mod tests {
     fn a_frame_is_left_twice_its_cost_before_the_refresh() {
         let cost = Duration::from_millis(4);
 
-        assert_eq!(late_for(PERIOD, cost), PERIOD - Duration::from_millis(9));
-        // A fast frame is still left three milliseconds...
         assert_eq!(
-            late_for(PERIOD, Duration::ZERO),
-            PERIOD - Duration::from_millis(3)
+            late_for(PERIOD, cost, false),
+            PERIOD - Duration::from_millis(9)
+        );
+        // A fast frame is still left the least room...
+        assert_eq!(
+            late_for(PERIOD, Duration::from_millis(1), false),
+            PERIOD - least_room(PERIOD, false)
         );
         // ...and a slow one is never drawn before the earliest time.
-        assert_eq!(late_for(PERIOD, PERIOD), earliest(PERIOD));
+        assert_eq!(late_for(PERIOD, PERIOD, false), earliest(PERIOD));
+    }
+
+    #[test]
+    fn a_frame_is_left_time_for_the_graphics_processor() {
+        // Six milliseconds at 60 Hz...
+        assert!(PERIOD / 3 < least_room(PERIOD, false));
+        assert!(least_room(PERIOD, false) <= Duration::from_millis(6));
+        // ...and three where a refresh is short.
+        assert_eq!(least_room(PERIOD / 2, false), Duration::from_millis(3));
+        assert_eq!(least_room(PERIOD / 4, false), Duration::from_millis(3));
+    }
+
+    #[test]
+    fn a_frame_is_drawn_later_while_the_window_is_typed_in() {
+        let pressed = Instant::now();
+
+        assert!(!is_typing(None, pressed));
+        assert!(is_typing(Some(pressed), pressed + TYPING / 2));
+        assert!(!is_typing(Some(pressed), pressed + TYPING));
+
+        assert_eq!(
+            late_for(PERIOD, Duration::ZERO, true),
+            PERIOD - Duration::from_millis(3)
+        );
+        assert!(late_for(PERIOD, Duration::ZERO, false) < late_for(PERIOD, Duration::ZERO, true));
     }
 
     #[test]

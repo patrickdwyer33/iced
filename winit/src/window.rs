@@ -345,6 +345,16 @@ where
         }
     }
 
+    /// Notes that the window has processed a key press, so that a paced
+    /// window draws its next frame as soon as it may, and draws later in
+    /// each refresh while it is typed in.
+    pub fn notice_key(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(pacer) = &mut self.pacer {
+            pacer.notice_key(Instant::now());
+        }
+    }
+
     pub fn tick(&mut self, now: Instant) -> Instant {
         let mut next = self.frame_clock.quantize(now);
 

@@ -1115,17 +1115,17 @@ async fn run_instance<P>(
 
                             // The frame that answers a key press or a click
                             // takes the place of the regular one
-                            if window_events.iter().any(|event| {
-                                matches!(
-                                    event,
-                                    core::Event::Keyboard(core::keyboard::Event::KeyPressed { .. })
-                                        | core::Event::Mouse(
-                                            core::mouse::Event::ButtonPressed(_)
-                                                | core::mouse::Event::ButtonReleased(_)
-                                        )
-                                )
-                            }) {
-                                window.notice_input();
+                            for event in &window_events {
+                                match event {
+                                    core::Event::Keyboard(core::keyboard::Event::KeyPressed {
+                                        ..
+                                    }) => window.notice_key(),
+                                    core::Event::Mouse(
+                                        core::mouse::Event::ButtonPressed(_)
+                                        | core::mouse::Event::ButtonReleased(_),
+                                    ) => window.notice_input(),
+                                    _ => {}
+                                }
                             }
 
                             let (ui_state, statuses) = user_interfaces
