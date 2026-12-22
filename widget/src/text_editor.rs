@@ -38,7 +38,7 @@ use crate::core::renderer;
 use crate::core::text::editor::{self, Editor as _};
 use crate::core::text::highlighter;
 use crate::core::text::parser;
-use crate::core::text::{self, LineHeight, Text, Wrapping};
+use crate::core::text::{self, LineHeight, Position, Text, Wrapping};
 use crate::core::theme;
 use crate::core::widget::{self, Widget};
 use crate::core::window;
@@ -689,6 +689,15 @@ where
     /// Returns the selected text of the [`Content`].
     pub fn selection(&self) -> Option<String> {
         self.0.borrow().editor.copy()
+    }
+
+    /// Returns the regions of the given ranges of text that are in view, each
+    /// with the index of its range, relative to the text of the
+    /// [`TextEditor`] that shows the [`Content`].
+    ///
+    /// The ranges must be in order and must not overlap.
+    pub fn regions(&self, ranges: &[(Position, Position)]) -> Vec<(usize, Rectangle)> {
+        self.0.borrow().editor.regions(ranges)
     }
 
     /// Returns the kind of [`LineEnding`] used for separating lines in the [`Content`].

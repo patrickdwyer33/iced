@@ -32,6 +32,12 @@ pub trait Editor: Sized + Default {
     /// Returns the current [`Selection`] of the [`Editor`], if visible.
     fn selection(&self) -> Option<Selection>;
 
+    /// Returns the regions of the given ranges of text that are in view, each
+    /// with the index of its range.
+    ///
+    /// The ranges must be in order and must not overlap.
+    fn regions(&self, ranges: &[(Position, Position)]) -> Vec<(usize, Rectangle)>;
+
     /// Returns the current selected text of the [`Editor`].
     fn copy(&self) -> Option<String>;
 

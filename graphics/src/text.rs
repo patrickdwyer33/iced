@@ -424,49 +424,97 @@ pub fn regions(
     end: cosmic_text::Cursor,
 ) -> Vec<Rectangle> {
     let mut regions = Vec::new();
-    let scroll = buffer.scroll();
+    let scroll = buffer.scroll().horizontal;
 
     for run in buffer.layout_runs() {
-        let line_i = run.line_i;
-        let line_w = run.line_w;
-        let line_top = run.line_top;
-        let line_height = run.line_height;
-        let line_break = run.line_height / 2.0;
+        regions.extend(run_regions(&run, start, end, scroll));
+    }
 
-        if line_i >= start.line && line_i <= end.line {
-            let mut highlights = run.highlight(start, end).peekable();
+    regions
+}
 
-            if highlights.peek().is_none() && run.glyphs.is_empty() && end.line > line_i {
-                regions.push(Rectangle {
-                    x: 0.0,
-                    y: line_top,
-                    width: line_break,
-                    height: line_height,
-                });
+/// Computes the regions of many ranges of text in the given buffer, each with
+/// the index of its range.
+///
+/// The ranges must be in order and must not overlap. Only those in view are
+/// looked at, so the cost does not grow with the ones scrolled out of it.
+pub fn regions_of(
+    buffer: &cosmic_text::Buffer,
+    ranges: &[(cosmic_text::Cursor, cosmic_text::Cursor)],
+) -> Vec<(usize, Rectangle)> {
+    let mut regions = Vec::new();
+    let scroll = buffer.scroll().horizontal;
+    let place = |cursor: &cosmic_text::Cursor| (cursor.line, cursor.index);
+
+    for run in buffer.layout_runs() {
+        // Glyphs are in visual order, which right-to-left text reverses
+        let first = run.glyphs.iter().map(|glyph| glyph.start).min();
+        let last = run.glyphs.iter().map(|glyph| glyph.end).max();
+        let first = (run.line_i, first.unwrap_or(0));
+        let last = (run.line_i, last.unwrap_or(0));
+
+        let skipped = ranges.partition_point(|(_, end)| place(end) <= first);
+
+        for (i, (start, end)) in ranges.iter().enumerate().skip(skipped) {
+            if place(start) > last {
+                break;
             }
 
-            while let Some((x, width)) = highlights.next() {
-                let mut min = x;
-                let mut max = x + width;
+            regions.extend(
+                run_regions(&run, *start, *end, scroll)
+                    .into_iter()
+                    .map(|region| (i, region)),
+            );
+        }
+    }
 
-                // Extend the last rect to the line edge for
-                // multi-line selections
-                if highlights.peek().is_none() && end.line > line_i {
-                    if run.rtl {
-                        min = 0.0;
-                    } else {
-                        max = line_w + line_break;
-                    }
-                }
+    regions
+}
 
-                regions.push(Rectangle {
-                    x: min - scroll.horizontal,
-                    y: line_top,
-                    width: (max - min).max(0.0),
-                    height: line_height,
-                });
+fn run_regions(
+    run: &cosmic_text::LayoutRun<'_>,
+    start: cosmic_text::Cursor,
+    end: cosmic_text::Cursor,
+    scroll: f32,
+) -> Vec<Rectangle> {
+    let mut regions = Vec::new();
+    let line_break = run.line_height / 2.0;
+
+    if run.line_i < start.line || run.line_i > end.line {
+        return regions;
+    }
+
+    let mut highlights = run.highlight(start, end).peekable();
+
+    if highlights.peek().is_none() && run.glyphs.is_empty() && end.line > run.line_i {
+        regions.push(Rectangle {
+            x: 0.0,
+            y: run.line_top,
+            width: line_break,
+            height: run.line_height,
+        });
+    }
+
+    while let Some((x, width)) = highlights.next() {
+        let mut min = x;
+        let mut max = x + width;
+
+        // Extend the last rect to the line edge for
+        // multi-line selections
+        if highlights.peek().is_none() && end.line > run.line_i {
+            if run.rtl {
+                min = 0.0;
+            } else {
+                max = run.line_w + line_break;
             }
         }
+
+        regions.push(Rectangle {
+            x: min - scroll,
+            y: run.line_top,
+            width: (max - min).max(0.0),
+            height: run.line_height,
+        });
     }
 
     regions

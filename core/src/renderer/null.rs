@@ -178,6 +178,10 @@ impl text::Editor for () {
         None
     }
 
+    fn regions(&self, _ranges: &[(text::Position, text::Position)]) -> Vec<(usize, Rectangle)> {
+        Vec::new()
+    }
+
     fn copy(&self) -> Option<String> {
         None
     }

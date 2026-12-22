@@ -2,7 +2,7 @@
 use crate::core::text::editor::{self, Action, Cursor, Direction, Edit, Motion, Selection};
 use crate::core::text::highlighter;
 use crate::core::text::{Alignment, LineHeight, Parser, Position, Wrapping};
-use crate::core::{Font, Pixels, Point, Size};
+use crate::core::{Font, Pixels, Point, Rectangle, Size};
 use crate::text;
 
 use cosmic_text::Edit as _;
@@ -228,6 +228,20 @@ impl editor::Editor for Editor {
         *internal.selection.write().expect("Write to cursor cache") = Some(cursor.clone());
 
         Some(cursor)
+    }
+
+    fn regions(&self, ranges: &[(Position, Position)]) -> Vec<(usize, Rectangle)> {
+        let internal = self.internal();
+        let cursor = |at: Position| cosmic_text::Cursor::new(at.line, at.index);
+        let ranges: Vec<_> = ranges
+            .iter()
+            .map(|(start, end)| (cursor(*start), cursor(*end)))
+            .collect();
+
+        text::regions_of(buffer_from_editor(&internal.editor), &ranges)
+            .into_iter()
+            .map(|(i, region)| (i, region * (1.0 / internal.hint_factor)))
+            .collect()
     }
 
     fn cursor(&self) -> Cursor {
@@ -1028,5 +1042,142 @@ impl History {
         self.changes.truncate(self.current);
         self.changes.push(change);
         self.current += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::text::editor::Editor as _;
+    use crate::core::text::parser::PlainText;
+
+    const LINE: f32 = 20.0;
+
+    fn editor(text: &str, width: f32, lines: f32) -> Editor {
+        let mut editor = Editor::with_text(text);
+
+        editor.update(
+            Size::new(width, lines * LINE),
+            Font::default(),
+            Pixels(14.0),
+            LineHeight::Absolute(Pixels(LINE)),
+            Wrapping::Word,
+            Alignment::Default,
+            None,
+            &mut PlainText,
+        );
+
+        editor
+    }
+
+    fn found(editor: &Editor, words: &str) -> Vec<(Position, Position)> {
+        editor
+            .lines()
+            .enumerate()
+            .flat_map(|(line, content)| {
+                content
+                    .text
+                    .match_indices(words)
+                    .map(|(index, _)| {
+                        let at = |index| Position { line, index };
+                        (at(index), at(index + words.len()))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The regions of each range as the selection of it alone has them.
+    fn selected(editor: &mut Editor, ranges: &[(Position, Position)]) -> Vec<(usize, Rectangle)> {
+        let mut regions = Vec::new();
+
+        for (i, (start, end)) in ranges.iter().enumerate() {
+            editor.move_to(Cursor {
+                position: *end,
+                selection: Some(*start),
+            });
+
+            let Some(Selection::Range(selection)) = editor.selection() else {
+                panic!("a range is selected");
+            };
+
+            regions.extend(selection.iter().map(|region| (i, *region)));
+        }
+
+        regions
+    }
+
+    fn sorted(mut regions: Vec<(usize, Rectangle)>) -> Vec<(usize, Rectangle)> {
+        regions.sort_by(|(a, one), (b, other)| a.cmp(b).then(one.y.total_cmp(&other.y)));
+        regions
+    }
+
+    #[test]
+    fn regions_are_those_of_a_selection() {
+        let texts = [
+            ("one two one", "one"),
+            (
+                "some words that wrap over a few lines of words",
+                "that wrap over a",
+            ),
+            ("first\n\nwords and\nmore words", "words"),
+            ("שלום עולם שלום וגם עוד מילים שלום", "שלום"),
+            ("left שלום עולם right שלום left", "עולם right"),
+        ];
+
+        for (text, words) in texts {
+            for width in [60.0, 100.0, 1_000.0] {
+                let mut editor = editor(text, width, 50.0);
+                let ranges = found(&editor, words);
+                let regions = sorted(editor.regions(&ranges));
+
+                assert!(!ranges.is_empty() && !regions.is_empty(), "{text}");
+                assert_eq!(
+                    regions,
+                    sorted(selected(&mut editor, &ranges)),
+                    "{text} in {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_range_of_many_lines_has_a_region_in_each() {
+        let mut editor = editor("one\n\nthree\nfour", 1_000.0, 50.0);
+        let range = (
+            Position { line: 0, index: 1 },
+            Position { line: 3, index: 2 },
+        );
+        let regions = editor.regions(&[range]);
+
+        assert_eq!(regions.len(), 4);
+        assert_eq!(regions, selected(&mut editor, &[range]));
+    }
+
+    #[test]
+    fn only_regions_in_view_are_returned() {
+        let text = "a word and another word\n".repeat(5_000);
+        let mut editor = editor(&text, 1_000.0, 6.0);
+        let ranges = found(&editor, "word");
+        assert_eq!(ranges.len(), 10_000);
+
+        let top = editor.regions(&ranges);
+        assert!(top.len() <= 14, "{}", top.len());
+        assert_eq!((top[0].0, top[0].1.y), (0, 0.0));
+
+        editor.perform(Action::Scroll { lines: 100 });
+
+        let regions = editor.regions(&ranges);
+        assert!(regions.len() <= 16, "{}", regions.len());
+
+        let (i, region) = regions[0];
+        assert_eq!(i, 200);
+        assert_eq!(region, Rectangle { y: 0.0, ..top[0].1 });
+    }
+
+    #[test]
+    fn regions_of_nothing_are_none() {
+        assert!(editor("words", 100.0, 5.0).regions(&[]).is_empty());
+        assert!(editor("", 100.0, 5.0).regions(&[]).is_empty());
     }
 }
