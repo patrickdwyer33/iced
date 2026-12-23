@@ -361,7 +361,8 @@ fn to_align(alignment: Alignment) -> Option<cosmic_text::Align> {
 pub fn to_shaping(shaping: Shaping, text: &str) -> cosmic_text::Shaping {
     match shaping {
         Shaping::Auto => {
-            if text.is_ascii() {
+            // Basic shaping draws a tab as a character the font lacks.
+            if text.is_ascii() && !text.contains('\t') {
                 cosmic_text::Shaping::Basic
             } else {
                 cosmic_text::Shaping::Advanced

@@ -692,6 +692,37 @@ mod tests {
         Paragraph::with_spans(text)
     }
 
+    fn plain_paragraph(content: &str) -> Paragraph {
+        let text = Text {
+            content,
+            bounds: Size::new(1000.0, f32::INFINITY),
+            size: Pixels(20.0),
+            line_height: LineHeight::Relative(1.5),
+            font: Font::default(),
+            align_x: Alignment::Default,
+            align_y: alignment::Vertical::Top,
+            shaping: Shaping::default(),
+            wrapping: Wrapping::default(),
+            ellipsis: Ellipsis::default(),
+            hint_factor: None,
+        };
+
+        Paragraph::with_text(text)
+    }
+
+    /// Fonts have no glyph for a tab, so it should be drawn as the space is.
+    #[test]
+    fn tabs_are_blank() {
+        let glyph = |content| {
+            let paragraph = plain_paragraph(content);
+            let layout = paragraph.buffer().lines[0].layout_opt().unwrap();
+
+            layout[0].glyphs[1].glyph_id
+        };
+
+        assert_eq!(glyph("a\tb"), glyph("a b"));
+    }
+
     /// Bounds should cover the ink of the span, without stretching to the
     /// line height.
     #[test]
