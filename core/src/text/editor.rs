@@ -146,8 +146,8 @@ pub enum Action {
     Drag(Point),
     /// Scroll the [`Editor`] a certain amount of lines.
     Scroll {
-        /// The amount of lines to scroll.
-        lines: i32,
+        /// The amount of lines to scroll, which may be a part of one.
+        lines: f32,
     },
 }
 
@@ -323,7 +323,6 @@ pub struct State {
     preedit: Option<input_method::Preedit>,
     last_click: Option<mouse::Click>,
     is_dragging: bool,
-    partial_scroll: f32,
 }
 
 impl State {
@@ -444,15 +443,19 @@ impl State {
                                 0.0
                             }
                         }
-                        mouse::ScrollDelta::Pixels { y, .. } => -y / 4.0,
+                        mouse::ScrollDelta::Pixels { y, .. } => {
+                            let line_height =
+                                editor.line_height().to_absolute(editor.text_size()).0;
+
+                            if line_height > 0.0 {
+                                -y / line_height
+                            } else {
+                                0.0
+                            }
+                        }
                     };
 
-                    let lines = lines + self.partial_scroll;
-                    self.partial_scroll = lines.fract();
-
-                    Some(Update::Action(Action::Scroll {
-                        lines: lines as i32,
-                    }))
+                    Some(Update::Action(Action::Scroll { lines }))
                 }
                 _ => None,
             },

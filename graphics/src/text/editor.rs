@@ -552,11 +552,11 @@ impl editor::Editor for Editor {
                     editor.action(
                         font_system.raw(),
                         cosmic_text::Action::Scroll {
-                            pixels: lines as f32 * buffer_from_editor(editor).metrics().line_height,
+                            pixels: lines * buffer_from_editor(editor).metrics().line_height,
                         },
                     );
 
-                    buffer_mut_from_editor(editor).shape_until_scroll(&mut font_system.raw, false);
+                    shape_until_scroll(buffer_mut_from_editor(editor), font_system.raw());
                 }
             }
 
@@ -713,7 +713,7 @@ impl editor::Editor for Editor {
                 internal.alignment = new_alignment;
             }
 
-            buffer.shape_until_scroll(font_system.raw(), false);
+            shape_until_scroll(buffer, font_system.raw());
 
             if let Some(topmost_line_changed) = internal.topmost_line_changed.take() {
                 log::trace!("Notifying parser of line change: {topmost_line_changed}");
@@ -983,6 +983,47 @@ where
     }
 }
 
+/// Shapes what is visible, and scrolls back what would leave room below the last line.
+///
+/// `cosmic_text` keeps a scroll inside of the text unless it starts at its first
+/// paragraph, which may be as long as many lines.
+fn shape_until_scroll(buffer: &mut cosmic_text::Buffer, font_system: &mut cosmic_text::FontSystem) {
+    buffer.shape_until_scroll(font_system, false);
+
+    let scroll = buffer.scroll();
+    let (_, height) = buffer.size();
+
+    let Some(height) = height.filter(|_| scroll.line == 0 && scroll.vertical > 0.0) else {
+        return;
+    };
+
+    let line_height = buffer.metrics().line_height;
+    let visible_end = scroll.vertical + height;
+    let mut end = 0.0;
+
+    for line in &buffer.lines {
+        // A line that was not shaped is below what is visible
+        let Some(layout) = line.layout_opt() else {
+            return;
+        };
+
+        end += layout
+            .iter()
+            .map(|line| line.line_height(line_height))
+            .sum::<f32>();
+
+        if end >= visible_end {
+            return;
+        }
+    }
+
+    buffer.set_scroll(cosmic_text::Scroll {
+        vertical: (end - height).max(0.0),
+        ..scroll
+    });
+    buffer.shape_until_scroll(font_system, false);
+}
+
 fn shape_until_cursor(
     editor: &mut cosmic_text::Editor<'static>,
     font_system: &mut cosmic_text::FontSystem,
@@ -1165,7 +1206,7 @@ mod tests {
         assert!(top.len() <= 14, "{}", top.len());
         assert_eq!((top[0].0, top[0].1.y), (0, 0.0));
 
-        editor.perform(Action::Scroll { lines: 100 });
+        editor.perform(Action::Scroll { lines: 100.0 });
 
         let regions = editor.regions(&ranges);
         assert!(regions.len() <= 16, "{}", regions.len());
@@ -1179,5 +1220,129 @@ mod tests {
     fn regions_of_nothing_are_none() {
         assert!(editor("words", 100.0, 5.0).regions(&[]).is_empty());
         assert!(editor("", 100.0, 5.0).regions(&[]).is_empty());
+    }
+
+    /// Eight rows, of one paragraph.
+    const WRAPPED: &str = "one two three four five six seven eight";
+
+    fn caret(editor: &Editor) -> f32 {
+        match editor.selection() {
+            Some(Selection::Caret(at)) => at.y,
+            // Its line is too far below what is visible to be shaped
+            None => f32::INFINITY,
+            Some(Selection::Range(_)) => panic!("nothing is selected"),
+        }
+    }
+
+    fn at_the_end(text: &str, lines: f32) -> (Editor, f32) {
+        let mut editor = editor(text, 40.0, lines);
+        let rows = (editor_of_all(text).min_bounds().height / LINE).round();
+
+        editor.move_to(Cursor {
+            position: Position {
+                line: editor.line_count() - 1,
+                index: text.lines().last().unwrap_or_default().len(),
+            },
+            selection: None,
+        });
+
+        (editor, rows)
+    }
+
+    fn editor_of_all(text: &str) -> Editor {
+        editor(text, 40.0, 1000.0)
+    }
+
+    #[test]
+    fn a_scroll_stops_at_the_last_row_of_a_wrapped_paragraph() {
+        for text in [WRAPPED, "one two three four five six seven\neight"] {
+            let (mut editor, rows) = at_the_end(text, 3.0);
+            assert!(rows > 6.0, "it wraps: {rows}");
+
+            for _ in 0..20 {
+                editor.perform(Action::Scroll { lines: 1.0 });
+
+                assert!(caret(&editor) >= 2.0 * LINE - 0.01, "{}", caret(&editor));
+                assert!(editor.min_bounds().height >= 3.0 * LINE);
+            }
+
+            assert!((caret(&editor) - 2.0 * LINE).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn a_text_that_fits_does_not_scroll() {
+        let (mut editor, rows) = at_the_end("one two three", 6.0);
+
+        for lines in [1.0, 0.4, 2.0, -1.0] {
+            editor.perform(Action::Scroll { lines });
+
+            assert_eq!(caret(&editor), (rows - 1.0) * LINE);
+            assert_eq!(editor.min_bounds().height, rows * LINE);
+        }
+    }
+
+    #[test]
+    fn a_scroll_moves_by_part_of_a_line() {
+        let (mut editor, rows) = at_the_end(WRAPPED, 3.0);
+
+        editor.perform(Action::Scroll { lines: -100.0 });
+        editor.perform(Action::Scroll { lines: 0.25 });
+
+        assert!((caret(&editor) - (rows - 1.25) * LINE).abs() < 0.01);
+    }
+
+    #[test]
+    fn an_editor_that_grows_shows_what_is_above_its_last_row() {
+        let (mut editor, rows) = at_the_end(WRAPPED, 3.0);
+        editor.perform(Action::Scroll { lines: 100.0 });
+
+        editor.update(
+            Size::new(40.0, 5.0 * LINE),
+            Font::default(),
+            Pixels(14.0),
+            LineHeight::Absolute(Pixels(LINE)),
+            Wrapping::Word,
+            Alignment::Default,
+            None,
+            &mut PlainText,
+        );
+
+        assert!(rows > 5.0);
+        assert!((caret(&editor) - 4.0 * LINE).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_pixel_scroll_moves_the_text_as_far_as_the_finger() {
+        use crate::core::{Event, Padding, Rectangle, mouse};
+
+        let (mut editor, rows) = at_the_end(WRAPPED, 3.0);
+        editor.perform(Action::Scroll { lines: -100.0 });
+
+        let mut state = editor::State::new();
+        let bounds = Rectangle::with_size(Size::new(40.0, 3.0 * LINE));
+        let start = caret(&editor);
+
+        for moved in 1..=5 {
+            let update = state.update::<()>(
+                &editor,
+                &Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -7.0 },
+                }),
+                bounds,
+                Padding::ZERO,
+                mouse::Cursor::Available(Point::new(5.0, 5.0)),
+                |_| None,
+            );
+
+            let Some(editor::Update::Action(action)) = update else {
+                panic!("a wheel scrolls");
+            };
+
+            editor.perform(action);
+            assert!((start - caret(&editor) - 7.0 * moved as f32).abs() < 0.01);
+        }
+
+        assert!(rows > 5.0);
     }
 }
