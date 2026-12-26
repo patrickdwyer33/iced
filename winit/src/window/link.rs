@@ -31,8 +31,8 @@ pub enum Pace {
     Draw { refresh: u64 },
     /// Redraw at `until`, when the regular frame of this refresh is due.
     WaitUntil { until: Instant },
-    /// A frame was already presented during this refresh; redraw once the
-    /// next one starts, at `next`.
+    /// A frame was already presented during this refresh, or for it; redraw
+    /// once the next that may have one starts, at `next`.
     WaitRefresh { next: Instant },
 }
 
@@ -215,6 +215,14 @@ impl Tick {
     }
 }
 
+/// How far apart the frames of a window are held.
+#[derive(Debug, Clone, Copy)]
+struct Hold {
+    between: Duration,
+    /// Whether that is a whole number of refreshes.
+    is_whole: bool,
+}
+
 /// When a window drew, and what its next frame waits for.
 #[derive(Debug, Default)]
 pub struct Schedule {
@@ -230,9 +238,119 @@ pub struct Schedule {
     has_input: bool,
     /// When a key was last pressed.
     key_pressed: Option<Instant>,
+    /// The least time between two frames by the rate the display states.
+    stated: Option<Duration>,
+    /// When the next frame is due by that rate, if it is the slower one.
+    due: Option<Instant>,
+    /// The tick a waiting redraw was last held back at by that rate. Unlike
+    /// one past `draw_by`, it is not overdue at the next.
+    held_at: Option<u64>,
+    /// When the refresh began that a waiting redraw was let through to.
+    let_through: Option<Instant>,
 }
 
 impl Schedule {
+    /// Takes the refresh rate the display states, in millihertz.
+    ///
+    /// Some displays refresh faster than the rate they are set to. A window
+    /// then draws for as many refreshes as were asked for. The stated rate
+    /// only chooses which: it never tells when one begins, nor how long it
+    /// lasts, and one no display has counts for nothing.
+    pub fn hold_to(&mut self, millihertz: Option<u32>) {
+        let stated = millihertz
+            .filter(|millihertz| (20_000..=1_000_000).contains(millihertz))
+            .map(|millihertz| Duration::from_nanos(1_000_000_000_000 / u64::from(millihertz)));
+
+        if self.stated != stated {
+            self.stated = stated;
+            self.due = None;
+        }
+    }
+
+    /// The time from one frame to the next by the stated rate, on a display
+    /// that refreshes every `period`, if that is the slower of the two.
+    fn hold(&self, period: Duration) -> Option<Hold> {
+        let stated = self.stated.filter(|stated| *stated > period * 101 / 100)?;
+        let refreshes = stated.as_secs_f64() / period.as_secs_f64();
+        let whole = refreshes.round();
+
+        // 59.94 Hz stated and 120 told are two refreshes to a frame, which
+        // counted to the letter would be three now and then
+        Some(if (refreshes - whole).abs() < whole * 0.01 {
+            Hold {
+                between: period * whole as u32,
+                is_whole: true,
+            }
+        } else {
+            Hold {
+                between: stated,
+                is_whole: false,
+            }
+        })
+    }
+
+    /// When a redraw may be asked for again, if the refresh that `began`
+    /// comes too soon for a frame by the stated rate.
+    ///
+    /// The time a frame is due is set by the last one drawn, and no redraw
+    /// that waits for it moves it.
+    fn held_until(&self, began: Instant, period: Duration) -> Option<Instant> {
+        let _ = self.hold(period)?;
+        // A tick may come a little early
+        let opens = self.due?.checked_sub(period / 4)?;
+        let ahead = opens
+            .checked_duration_since(began)
+            .filter(|ahead| !ahead.is_zero())?;
+        let refreshes = ahead.as_nanos().div_ceil(period.as_nanos().max(1));
+
+        Some(began + Duration::from_nanos_u128(refreshes * period.as_nanos()))
+    }
+
+    /// Sets when the next frame is due, after one drawn for the refresh that
+    /// `began`.
+    ///
+    /// The frames keep to a grid, so that one drawn for an odd tick does not
+    /// move those after it, and a rate that is no whole part of the display's
+    /// is met on average. A frame outside of the grid begins it anew.
+    fn next_due(&self, began: Instant, period: Duration) -> Option<Instant> {
+        let hold = self.hold(period)?;
+
+        let on_grid = self
+            .due
+            .filter(|due| began + period / 4 >= *due && began < *due + period * 3 / 4);
+
+        let from = match on_grid {
+            // The lengths told are not exact, and add up
+            Some(due) if hold.is_whole => {
+                if began > due {
+                    due + (began - due) / 8
+                } else {
+                    due - (due - began) / 8
+                }
+            }
+            Some(due) => due,
+            None => began,
+        };
+
+        Some(from + hold.between)
+    }
+
+    /// The tick after which every tick is to ask for the waiting redraw, if
+    /// there is one.
+    ///
+    /// The time a redraw held back named for itself is counted on from a tick
+    /// that may have come halfway through a refresh, so each tick asks
+    /// whether its refresh is the one.
+    pub fn asks_after(&self) -> Option<u64> {
+        self.draw_by.or(self.held_at)
+    }
+
+    /// The time from one frame to the next, on a display that refreshes every
+    /// `period`.
+    pub fn frame_period(&self, period: Duration) -> Duration {
+        self.hold(period).map_or(period, |hold| hold.between)
+    }
+
     /// Decides whether a redraw requested at `now` draws or waits, given the
     /// last tick of the display link. See [`pace`].
     ///
@@ -242,6 +360,19 @@ impl Schedule {
     pub fn pace(&mut self, now: Instant, tick: Tick) -> Pace {
         let period = tick.period;
         let (refresh, began) = refresh_at(tick.refresh, tick.began, period, now);
+
+        self.held_at = None;
+
+        // One already let through to a refresh is not held back again
+        if self.draw_by.is_none() {
+            if let Some(next) = self.held_until(began, period) {
+                self.held_at = Some(tick.ticks);
+
+                return Pace::WaitRefresh { next };
+            }
+
+            self.let_through = Some(began);
+        }
 
         let is_overdue = tick.is_after(self.draw_by);
         let drawn = self
@@ -262,6 +393,15 @@ impl Schedule {
         match pace {
             Pace::Draw { refresh } => {
                 self.drawn = Some((refresh, tick.ticks));
+                // A tick halfway through that refresh begins no other
+                let began = self
+                    .let_through
+                    .take()
+                    .filter(|let_through| {
+                        began.saturating_duration_since(*let_through) < period * 3 / 4
+                    })
+                    .unwrap_or(began);
+                self.due = self.next_due(began, period);
                 self.draw_by = None;
                 self.draw_started = Some(now);
                 self.has_input = false;
@@ -302,7 +442,15 @@ impl Schedule {
 pub struct Pacer {
     link: main_loop::Link,
     schedule: Schedule,
+    /// When the rate the display states was last read.
+    rate_read: Option<Instant>,
 }
+
+/// How long a rate the display stated is taken to hold.
+///
+/// Nothing tells of a display set to another mode under an open window. To
+/// read the mode takes some tens of microseconds.
+const RATE_HOLDS: Duration = Duration::from_secs(1);
 
 impl Pacer {
     /// Starts pacing the frames of the given window, if the system can tell
@@ -311,6 +459,7 @@ impl Pacer {
         Some(Self {
             link: main_loop::Link::new(window)?,
             schedule: Schedule::default(),
+            rate_read: None,
         })
     }
 
@@ -326,12 +475,26 @@ impl Pacer {
         self.schedule.key_pressed = Some(now);
     }
 
-    /// How long a refresh of the display lasts, as its link last told.
-    ///
-    /// The rate a display states may be another than the one it refreshes
-    /// at, and the latter may change at any time.
+    /// Whether the rate the display states is to be read again at `now`.
+    pub fn needs_rate(&self, now: Instant) -> bool {
+        self.rate_read
+            .is_none_or(|read| now.saturating_duration_since(read) >= RATE_HOLDS)
+    }
+
+    /// Takes the rate the display states, in millihertz, as read at `now`.
+    /// See [`Schedule::hold_to`].
+    pub fn hold_to(&mut self, millihertz: Option<u32>, now: Instant) {
+        self.rate_read = Some(now);
+        self.schedule.hold_to(millihertz);
+    }
+
+    /// The time from one frame of the window to the next: a refresh of the
+    /// display, as its link last told, or longer where the display states a
+    /// slower rate.
     pub fn period(&self) -> Option<Duration> {
-        self.link.last_tick().map(|tick| tick.period)
+        self.link
+            .last_tick()
+            .map(|tick| self.schedule.frame_period(tick.period))
     }
 
     /// Decides whether a redraw requested at `now` draws or waits. See
@@ -346,7 +509,7 @@ impl Pacer {
         };
 
         let pace = self.schedule.pace(now, tick);
-        self.link.draw_by(self.schedule.draw_by);
+        self.link.draw_by(self.schedule.asks_after());
 
         pace
     }
@@ -625,6 +788,18 @@ mod tests {
     /// that was not before, at the time it named itself, and by a tick that
     /// finds the redraw overdue.
     fn frames(refreshes: &[Refresh], wants: impl Fn(Duration) -> bool) -> Vec<Drawn> {
+        frames_held(refreshes, |_| None, wants, &[])
+    }
+
+    /// The [`frames`] on a display that states a rate, in millihertz, with
+    /// keys pressed at the times of `presses`. The system tells of a press as
+    /// the next refresh begins.
+    fn frames_held(
+        refreshes: &[Refresh],
+        states: impl Fn(Duration) -> Option<u32>,
+        wants: impl Fn(Duration) -> bool,
+        presses: &[Duration],
+    ) -> Vec<Drawn> {
         const STEP: Duration = Duration::from_micros(50);
 
         let start = Instant::now();
@@ -637,8 +812,12 @@ mod tests {
         let mut redraw_at: Option<Instant> = None;
         let mut frames = Vec::new();
         let mut now = Duration::ZERO;
+        let mut presses = presses.iter().peekable();
 
         while now < last {
+            schedule.hold_to(states(now));
+            let mut is_pressed = false;
+
             let mut asks = redraw_at.take_if(|at| *at <= start + now).is_some();
 
             while let Some((began, _, period)) =
@@ -654,13 +833,23 @@ mod tests {
                     };
 
                     idle += 1;
-                    asks |= next.is_after(schedule.draw_by);
+                    asks |= next.is_after(schedule.asks_after());
                     tick = Some(next);
+
+                    while presses.next_if(|press| **press <= now).is_some() {
+                        is_pressed = true;
+                    }
                 }
             }
 
             if let Some(tick) = tick {
-                if wanted.is_none() && wants(now) {
+                if is_pressed {
+                    schedule.has_input = true;
+                    schedule.key_pressed = Some(start + now);
+                    asks = true;
+                }
+
+                if wanted.is_none() && (is_pressed || wants(now)) {
                     wanted = Some((now, tick.ticks));
                     asks = true;
                 }
@@ -842,6 +1031,19 @@ mod tests {
         }
     }
 
+    /// The refreshes with a tick more halfway through one in `every`.
+    fn with_halves(refreshes: &[Refresh], every: usize) -> Vec<Refresh> {
+        refreshes
+            .iter()
+            .enumerate()
+            .flat_map(|(at, &(began, late, told))| {
+                let halfway = (at % every == every - 1).then_some((began + told / 2, late, told));
+
+                std::iter::once((began, late, told)).chain(halfway)
+            })
+            .collect()
+    }
+
     /// How many frames the refresh with the most of them got, on a display
     /// that refreshes every `period`.
     fn most_in_a_refresh(draws: &[Duration], period: Duration) -> usize {
@@ -856,16 +1058,7 @@ mod tests {
     fn a_tick_halfway_through_a_refresh_brings_it_no_second_frame() {
         // One tick more in every so many, which is 4 to 15 a second
         for every in [30, 12, 8] {
-            let refreshes: Vec<_> = steady(hz(120), hz(120), 4)
-                .into_iter()
-                .enumerate()
-                .flat_map(|(at, (began, late, told))| {
-                    let halfway =
-                        (at % every == every - 1).then_some((began + hz(120) / 2, late, told));
-
-                    std::iter::once((began, late, told)).chain(halfway)
-                })
-                .collect();
+            let refreshes = with_halves(&steady(hz(120), hz(120), 4), every);
             let draws = draws(&refreshes, |_| true);
 
             assert_eq!(most_in_a_refresh(&draws, hz(120)), 1, "one in {every}");
@@ -987,6 +1180,262 @@ mod tests {
                 "{:?} at {rate} Hz, told {told}",
                 frames.iter().max_by_key(|frame| frame.waited)
             );
+        }
+    }
+
+    /// The refreshes of `period` between each frame and the one before.
+    fn refreshes_apart(draws: &[Duration], period: Duration) -> Vec<u128> {
+        let refresh = |at: Duration| at.as_nanos() / period.as_nanos();
+
+        draws
+            .windows(2)
+            .map(|pair| refresh(pair[1]) - refresh(pair[0]))
+            .collect()
+    }
+
+    fn times(frames: Vec<Drawn>) -> Vec<Duration> {
+        frames.into_iter().map(|frame| frame.at).collect()
+    }
+
+    #[test]
+    fn a_window_draws_no_faster_than_the_rate_stated() {
+        for (stated, least, most) in [
+            (60_000, 2, 2),
+            (59_940, 2, 2),
+            (50_000, 2, 3),
+            (48_000, 2, 3),
+            (47_950, 2, 3),
+            (40_000, 3, 3),
+            (100_000, 1, 2),
+        ] {
+            let draws = times(frames_held(
+                &steady(hz(120), hz(120), 10),
+                |_| Some(stated),
+                |_| true,
+                &[],
+            ));
+            let apart = refreshes_apart(&draws, hz(120));
+
+            assert!(
+                apart.iter().all(|apart| (least..=most).contains(apart)),
+                "{apart:?} refreshes apart at {stated}"
+            );
+
+            let expected = stated as usize / 100;
+            assert!(
+                (expected - 3..=expected + 2).contains(&draws.len()),
+                "{} draws in 10 s at {stated}",
+                draws.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_rate_stated_that_is_not_the_slower_one_changes_nothing() {
+        // As fast, a hair slower, faster, and ones no display has
+        for (rate, stated) in [
+            (120, 120_000),
+            (120, 119_880),
+            (60, 60_000),
+            (60, 59_940),
+            (60, 120_000),
+            (120, 0),
+            (120, 1),
+            (120, 10_000),
+            (120, u32::MAX),
+        ] {
+            let refreshes = with_halves(&steady(hz(rate), hz(rate), 2), 7);
+            let held = times(frames_held(&refreshes, |_| Some(stated), |_| true, &[]));
+
+            assert_eq!(held, draws(&refreshes, |_| true), "{rate} Hz, {stated}");
+        }
+    }
+
+    #[test]
+    fn a_tick_halfway_through_a_refresh_moves_no_frame_to_another() {
+        let refreshes = steady(hz(120), hz(120), 4);
+
+        for every in [30, 13, 12, 8, 7] {
+            let with_more = with_halves(&refreshes, every);
+
+            let apart = |refreshes: &[Refresh]| {
+                let draws = times(frames_held(refreshes, |_| Some(60_000), |_| true, &[]));
+
+                refreshes_apart(&draws, hz(120))
+            };
+
+            assert_eq!(apart(&with_more), apart(&refreshes), "one in {every}");
+        }
+    }
+
+    #[test]
+    fn ticks_halfway_through_any_refreshes_hold_no_frame_back() {
+        // 14 more a second, which may come close to each other
+        for seed in 1..=20_u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut random = |below: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % below
+            };
+
+            let mut refreshes = Vec::new();
+            for (began, late, told) in steady(hz(120), hz(120), 10) {
+                refreshes.push((began, late, told));
+
+                if random(120) < 14 {
+                    refreshes.push((began + told / 2, late, told));
+                }
+            }
+
+            let draws = times(frames_held(&refreshes, |_| Some(60_000), |_| true, &[]));
+            let apart = refreshes_apart(&draws, hz(120));
+
+            assert!(
+                apart.iter().all(|apart| *apart == 2),
+                "{} of {} frames out of their place, seed {seed}",
+                apart.iter().filter(|apart| **apart != 2).count(),
+                apart.len()
+            );
+        }
+    }
+
+    #[test]
+    fn refreshes_said_to_begin_late_move_no_frame_to_another() {
+        for seed in 1..=20_u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut random = |below: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % below
+            };
+
+            let refreshes: Vec<_> = steady(hz(120), hz(120), 10)
+                .into_iter()
+                .map(|(began, late, told)| {
+                    let off = if random(6) == 0 { random(2_500) } else { 0 };
+
+                    (began + Duration::from_micros(off), late, told)
+                })
+                .collect();
+            let draws = times(frames_held(&refreshes, |_| Some(60_000), |_| true, &[]));
+            let apart = refreshes_apart(&draws, hz(120));
+
+            assert!(apart.iter().all(|apart| *apart == 2), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn a_window_follows_a_stated_rate_that_changes() {
+        let changed = Duration::from_secs(2);
+        let count = |from: u32, to: u32| {
+            let draws = times(frames_held(
+                &steady(hz(120), hz(120), 4),
+                |now| Some(if now < changed { from } else { to }),
+                |_| true,
+                &[],
+            ));
+
+            assert!(longest_gap(&draws) <= hz(120) * 3);
+            draws.iter().filter(|draw| **draw > changed).count()
+        };
+
+        assert!((117..=121).contains(&count(120_000, 60_000)));
+        assert!((237..=241).contains(&count(60_000, 120_000)));
+    }
+
+    #[test]
+    fn a_key_waits_no_longer_than_on_a_display_of_the_rate_stated() {
+        // While something animates, and in a window at rest
+        for animates in [true, false] {
+            let presses: Vec<_> = (0..40)
+                .map(|press| Duration::from_micros(100_000 + press * 90_770))
+                .collect();
+
+            // From each press to the refresh that shows its frame
+            let worst = |rate: u32| {
+                let draws = times(frames_held(
+                    &steady(hz(rate), hz(rate), 4),
+                    |_| Some(60_000),
+                    |_| animates,
+                    &presses,
+                ));
+
+                presses
+                    .iter()
+                    .map(|press| {
+                        let told = hz(rate) * press.as_nanos().div_ceil(hz(rate).as_nanos()) as u32;
+                        let drawn = draws.iter().find(|draw| **draw >= told).expect("a draw");
+                        let shown = drawn.as_nanos().div_ceil(hz(rate).as_nanos()) as u32;
+
+                        hz(rate) * shown - *press
+                    })
+                    .max()
+                    .expect("a press")
+            };
+
+            assert!(
+                worst(120) <= worst(60),
+                "{:?} and {:?}",
+                worst(120),
+                worst(60)
+            );
+        }
+    }
+
+    #[test]
+    fn a_stated_rate_never_stops_a_window() {
+        // Rates of no meaning that change at any time, told by a link that
+        // is late, uneven, leaves out ticks and may tell a wrong length
+        for seed in 1..=60_u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut random = |below: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % below
+            };
+
+            let mut refreshes = Vec::new();
+            for (at, (began, _, told)) in steady(hz(120), hz(120), 4).into_iter().enumerate() {
+                let late = Duration::from_micros(random(3_000));
+                let told = if random(4) == 0 {
+                    Duration::from_micros(1_000 + random(998_000))
+                } else {
+                    told
+                };
+
+                if random(12) > 0 || at == 0 {
+                    refreshes.push((began, late, told));
+                }
+                if random(10) == 0 {
+                    refreshes.push((began + hz(120) / 2, late, told));
+                }
+            }
+
+            let rates: Vec<_> = (0..20)
+                .map(|_| match random(3) {
+                    0 => 24_000 + random(200_000) as u32,
+                    1 => random(20_000) as u32,
+                    _ => 60_000,
+                })
+                .collect();
+
+            let frames = frames_held(
+                &refreshes,
+                |now| rates.get(now.as_millis() as usize / 200).copied(),
+                |now| now.as_millis() / 350 % 2 == 0 || now.as_millis() % 90 == 0,
+                &[],
+            );
+            let worst = frames
+                .iter()
+                .max_by_key(|frame| frame.waited)
+                .expect("a frame");
+
+            // Two refreshes of the slowest rate that counts
+            assert!(worst.waited <= hz(24) * 2, "{worst:?} of seed {seed}");
         }
     }
 }

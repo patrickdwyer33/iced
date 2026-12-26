@@ -253,6 +253,13 @@ fn not_before(last: Option<Instant>, next: Instant) -> Instant {
     last.map_or(next, |last| next.max(last))
 }
 
+/// The refresh rate stated by the monitor the window is on, in millihertz.
+fn stated_rate(window: &winit::window::Window) -> Option<u32> {
+    window
+        .current_monitor()
+        .and_then(|monitor| monitor.refresh_rate_millihertz())
+}
+
 struct FrameClock {
     anchor: Instant,
     period: Option<Duration>,
@@ -315,6 +322,10 @@ where
     pub fn pace(&mut self, now: Instant) -> Option<Instant> {
         #[cfg(target_os = "macos")]
         if let Some(pacer) = &mut self.pacer {
+            if pacer.needs_rate(now) {
+                pacer.hold_to(stated_rate(&self.raw), now);
+            }
+
             self.frame_due = match pacer.pace(now) {
                 link::Pace::Draw { .. } => None,
                 link::Pace::WaitUntil { until } => Some(until),
@@ -400,6 +411,11 @@ where
     /// A window dragged to a monitor with another refresh rate keeps its
     /// size, so nothing else tells the frame clock about it.
     pub fn sync_refresh_rate(&mut self, now: Instant) {
+        #[cfg(target_os = "macos")]
+        if let Some(pacer) = &mut self.pacer {
+            pacer.hold_to(stated_rate(&self.raw), now);
+        }
+
         if let Some(period) = self.monitor_period() {
             let _ = self.frame_clock.retime(now, period);
         }
@@ -412,12 +428,9 @@ where
             return Some(period);
         }
 
-        self.raw
-            .current_monitor()
-            .and_then(|monitor| monitor.refresh_rate_millihertz())
-            .map(|millihertz| {
-                Duration::from_nanos(1_000_000_000_000 / u64::from(millihertz.max(1)))
-            })
+        stated_rate(&self.raw).map(|millihertz| {
+            Duration::from_nanos(1_000_000_000_000 / u64::from(millihertz.max(1)))
+        })
     }
 
     pub fn position(&self) -> Option<Point> {
