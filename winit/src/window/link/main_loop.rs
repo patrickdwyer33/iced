@@ -3,7 +3,7 @@
 use crate::core::time::{Duration, Instant};
 use crate::core::window::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use super::refreshes_between;
+use super::Tick;
 
 use objc2::rc::Retained;
 use objc2::runtime::NSObject;
@@ -14,10 +14,11 @@ use objc2_quartz_core::{CACurrentMediaTime, CADisplayLink};
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 /// The refreshes without a redraw after which the link pauses, so that an
 /// idle window does not wake the event loop at every refresh.
-const IDLE_REFRESHES: u32 = 120;
+pub const IDLE_REFRESHES: u32 = 120;
 
 /// A display link that reports the refreshes of the display a window is on
 /// from the main run loop.
@@ -30,13 +31,17 @@ pub struct Link {
 }
 
 struct State {
-    refresh: Cell<Option<(u64, Instant)>>,
+    window: Weak<winit::window::Window>,
+    tick: Cell<Option<Tick>>,
+    /// The tick by which a waiting redraw is to be drawn. The ones after it
+    /// ask for the redraw again.
+    draw_by: Cell<Option<u64>>,
     idle: Cell<u32>,
 }
 
 impl Link {
     /// Starts a display link for the given window, if its view offers one.
-    pub fn new(window: &winit::window::Window) -> Option<Self> {
+    pub fn new(window: &Arc<winit::window::Window>) -> Option<Self> {
         let main_thread = MainThreadMarker::new()?;
         let handle = window.window_handle().ok()?;
 
@@ -57,7 +62,9 @@ impl Link {
         }
 
         let state = Rc::new(State {
-            refresh: Cell::new(None),
+            window: Arc::downgrade(window),
+            draw_by: Cell::new(None),
+            tick: Cell::new(None),
             idle: Cell::new(0),
         });
 
@@ -74,17 +81,25 @@ impl Link {
         Some(Self { raw, state })
     }
 
-    /// The refreshes counted, and when the last one counted began.
-    ///
-    /// Asking keeps the link ticking.
-    pub fn refresh(&self) -> Option<(u64, Instant)> {
+    /// Has the ticks after `draw_by` ask the window to redraw.
+    pub fn draw_by(&self, draw_by: Option<u64>) {
+        self.state.draw_by.set(draw_by);
+    }
+
+    /// What the link last told, if it has ticked.
+    pub fn last_tick(&self) -> Option<Tick> {
+        self.state.tick.get()
+    }
+
+    /// What the link last told, if it has ticked, and keeps it ticking.
+    pub fn keep_ticking(&self) -> Option<Tick> {
         self.state.idle.set(0);
 
         if self.raw.isPaused() {
             self.raw.setPaused(false);
         }
 
-        self.state.refresh.get()
+        self.last_tick()
     }
 }
 
@@ -114,16 +129,30 @@ define_class!(
                 .checked_sub(Duration::from_secs_f64(age))
                 .unwrap_or_else(Instant::now);
 
+            // How long the refresh really lasts, which on some displays is
+            // another time than the usual one
+            let length = link.targetTimestamp() - link.timestamp();
+            let period = [length, link.duration()]
+                .into_iter()
+                .find(|length| (0.001..1.0).contains(length))
+                .map_or(Duration::from_millis(16), Duration::from_secs_f64);
+
             // A tick may stand for several refreshes, if the event loop was
             // busy during the others
-            state.refresh.set(Some(match state.refresh.get() {
-                Some((tick, last)) => {
-                    let period = Duration::from_secs_f64(link.duration());
+            let tick = match state.tick.get() {
+                Some(tick) => tick.next(began, period),
+                None => Tick::first(began, period),
+            };
+            state.tick.set(Some(tick));
 
-                    (tick + refreshes_between(last, began, period), began)
-                }
-                None => (0, began),
-            }));
+            // The time a waiting redraw was put off to may be as wrong as
+            // the length told, so the tick asks for it. The event loop
+            // redraws once this returns
+            if tick.is_after(state.draw_by.get())
+                && let Some(window) = state.window.upgrade()
+            {
+                window.request_redraw();
+            }
 
             let idle = state.idle.get() + 1;
             state.idle.set(idle);

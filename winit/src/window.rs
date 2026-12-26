@@ -244,6 +244,15 @@ where
     frame_burst: usize,
 }
 
+/// The time to stamp a frame with that falls on `next` of the grid, after a
+/// frame stamped `last`.
+///
+/// The grid may move back with a new period, and the time an animation is
+/// told never does.
+fn not_before(last: Option<Instant>, next: Instant) -> Instant {
+    last.map_or(next, |last| next.max(last))
+}
+
 struct FrameClock {
     anchor: Instant,
     period: Option<Duration>,
@@ -260,9 +269,11 @@ impl FrameClock {
     }
 
     /// Takes the given period, reanchoring the grid if it differs from the
-    /// current one. Returns whether it did.
+    /// current one by more than a measurement does. Returns whether it did.
     fn retime(&mut self, now: Instant, period: Duration) -> bool {
-        let is_new = self.period != Some(period);
+        let is_new = self
+            .period
+            .is_none_or(|current| current.abs_diff(period) > current / 100);
 
         if is_new {
             self.reanchor(now, period);
@@ -303,10 +314,8 @@ where
     /// In the latter case, the pending redraw is scheduled for that time.
     pub fn pace(&mut self, now: Instant) -> Option<Instant> {
         #[cfg(target_os = "macos")]
-        if let Some(pacer) = &mut self.pacer
-            && let Some(period) = self.frame_clock.period
-        {
-            self.frame_due = match pacer.pace(now, period) {
+        if let Some(pacer) = &mut self.pacer {
+            self.frame_due = match pacer.pace(now) {
                 link::Pace::Draw { .. } => None,
                 link::Pace::WaitUntil { until } => Some(until),
                 link::Pace::WaitRefresh { next } => Some(next),
@@ -314,6 +323,10 @@ where
 
             if self.frame_due.is_some() {
                 self.redraw_at = self.frame_due;
+            }
+
+            if let Some(period) = pacer.period() {
+                let _ = self.frame_clock.retime(now, period);
             }
         }
 
@@ -326,10 +339,8 @@ where
     /// Notes that the frame being drawn was presented at `now`.
     pub fn presented(&mut self, now: Instant) {
         #[cfg(target_os = "macos")]
-        if let Some(pacer) = &mut self.pacer
-            && let Some(period) = self.frame_clock.period
-        {
-            pacer.presented(now, period);
+        if let Some(pacer) = &mut self.pacer {
+            pacer.presented(now);
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -371,6 +382,8 @@ where
             }
         }
 
+        next = not_before(self.last_frame, next);
+
         self.last_frame = Some(next);
         next
     }
@@ -393,6 +406,12 @@ where
     }
 
     fn monitor_period(&self) -> Option<Duration> {
+        // The rate a display refreshes at may be another than it states
+        #[cfg(target_os = "macos")]
+        if let Some(period) = self.pacer.as_ref().and_then(link::Pacer::period) {
+            return Some(period);
+        }
+
         self.raw
             .current_monitor()
             .and_then(|monitor| monitor.refresh_rate_millihertz())
@@ -863,5 +882,34 @@ mod tests {
             stamps[0] >= boundary,
             "the frame is stamped before the blink boundary"
         );
+    }
+
+    #[test]
+    fn frames_are_not_stamped_back_in_time_when_the_period_changes() {
+        let start = Instant::now();
+        let mut clock = FrameClock {
+            anchor: start,
+            period: None,
+        };
+        let mut last = None;
+        let mut moved_back = 0;
+
+        // Frames 8.3 ms apart, whose refreshes are told to last 41.7 ms and
+        // 8.3 ms in turn
+        for frame in 0..240 {
+            let now = start + Duration::from_micros(5_000 + frame * 8_333);
+            let period = [41_667, 8_333][frame as usize % 2];
+
+            let _ = clock.retime(now, Duration::from_micros(period));
+            let next = clock.quantize(now);
+            let stamp = super::not_before(last, next);
+
+            moved_back += u32::from(last.is_some_and(|last| next < last));
+            assert!(last.is_none_or(|last| last <= stamp));
+
+            last = Some(stamp);
+        }
+
+        assert!(moved_back > 0, "the grid moved back");
     }
 }
