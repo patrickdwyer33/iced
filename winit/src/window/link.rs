@@ -131,17 +131,21 @@ pub fn late_for(period: Duration, cost: Duration, typing: bool) -> Duration {
 
 /// The least time a frame is left before the next refresh.
 ///
-/// Its cost ends as its present returns, and leaves out two things that make
-/// it miss the refresh: the graphics processor may take a few milliseconds
-/// more to finish it, and messages or events being processed when the frame
-/// is due hold it back. At 60 Hz it is left six milliseconds; at high
-/// refresh rates, three are all a short refresh can spare.
+/// Its cost ends as its present returns, and leaves out what else makes it
+/// miss the refresh: the timer wakes the event loop up to a millisecond late,
+/// the graphics processor takes about two more to finish the frame, and
+/// messages or events being processed when the frame is due hold it back. A
+/// frame that misses keeps its drawable for another refresh, and the next one,
+/// which may show a key press, waits for it.
+///
+/// At 60 Hz it is left six milliseconds; at high refresh rates, four are all a
+/// short refresh can spare.
 ///
 /// A key press that arrives after the frame waits for the next refresh, so
 /// the more room a frame is left, the more of them wait. While the window is
-/// being typed in, it is left three milliseconds at any rate.
+/// being typed in, it is left four milliseconds at any rate.
 pub fn least_room(period: Duration, typing: bool) -> Duration {
-    let least = Duration::from_millis(3);
+    let least = Duration::from_millis(4);
 
     if typing {
         least
@@ -696,9 +700,22 @@ mod tests {
         // Six milliseconds at 60 Hz...
         assert!(PERIOD / 3 < least_room(PERIOD, false));
         assert!(least_room(PERIOD, false) <= Duration::from_millis(6));
-        // ...and three where a refresh is short.
-        assert_eq!(least_room(PERIOD / 2, false), Duration::from_millis(3));
-        assert_eq!(least_room(PERIOD / 4, false), Duration::from_millis(3));
+        // ...and four where a refresh is short.
+        assert_eq!(least_room(PERIOD / 2, false), Duration::from_millis(4));
+        assert_eq!(least_room(PERIOD / 4, false), Duration::from_millis(4));
+    }
+
+    #[test]
+    fn a_frame_begun_late_is_done_before_its_refresh_while_typed_in() {
+        let woken_late = Duration::from_micros(1000);
+        let cost = Duration::from_micros(1100);
+        let graphics = Duration::from_micros(1800);
+
+        for rate in [60, 120] {
+            let begun = late_for(hz(rate), cost, true) + woken_late;
+
+            assert!(begun + cost + graphics <= hz(rate), "at {rate} Hz");
+        }
     }
 
     #[test]
@@ -711,7 +728,7 @@ mod tests {
 
         assert_eq!(
             late_for(PERIOD, Duration::ZERO, true),
-            PERIOD - Duration::from_millis(3)
+            PERIOD - Duration::from_millis(4)
         );
         assert!(late_for(PERIOD, Duration::ZERO, false) < late_for(PERIOD, Duration::ZERO, true));
     }
